@@ -1,0 +1,219 @@
+<!DOCTYPE html>
+<html lang="ar">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, user-scalable=no, minimum-scale=1.0, maximum-scale=1.0" />
+    <title>Wardrobe AR Test</title>
+    <script src="https://aframe.io/releases/1.3.0/aframe.min.js"></script>
+    <script src="https://raw.githack.com/AR-js-org/AR.js/master/aframe/build/aframe-ar.js"></script>
+    <style>
+      body { margin: 0; overflow: hidden; }
+      #status {
+        position: fixed;
+        top: 12px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 9999;
+        background: rgba(0, 0, 0, 0.65);
+        color: #fff;
+        font-family: sans-serif;
+        font-size: 14px;
+        padding: 6px 14px;
+        border-radius: 20px;
+        pointer-events: none;
+        direction: rtl;
+        white-space: nowrap;
+      }
+      #controls {
+        position: fixed;
+        bottom: 20px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 9999;
+        display: flex;
+        gap: 10px;
+        direction: rtl;
+      }
+      .ar-btn {
+        background: rgba(0, 0, 0, 0.72);
+        color: #fff;
+        border: 1px solid rgba(255, 255, 255, 0.35);
+        border-radius: 24px;
+        padding: 10px 16px;
+        font-family: sans-serif;
+        font-size: 13px;
+        font-weight: bold;
+        cursor: pointer;
+        white-space: nowrap;
+        backdrop-filter: blur(4px);
+      }
+      .ar-btn.active {
+        background: #16a34a;
+        border-color: #4ade80;
+      }
+      .ar-btn:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+    </style>
+  </head>
+  <body>
+    <div id="status">جاري تحميل الموديل...</div>
+
+    <div id="controls">
+      <button id="lockBtn" class="ar-btn" disabled>تثبيت الموديل</button>
+      <button id="camBtn" class="ar-btn">تغيير الكاميرا</button>
+    </div>
+
+    <a-scene
+      embedded
+      vr-mode-ui="enabled: false"
+      renderer="antialias: true; colorManagement: true;"
+      arjs="sourceType: webcam; debugUIEnabled: false;">
+
+      <!-- إضاءة ناعمة عشان الخامات تبان واضحة ومنورة -->
+      <a-light type="ambient" color="#ffffff" intensity="1.1"></a-light>
+      <a-light type="directional" color="#ffffff" intensity="0.9" position="2 4 3"></a-light>
+
+      <a-marker id="myMarker" type="pattern" url="IT.patt"></a-marker>
+
+      <!-- الموديل خارج a-marker برمجياً لسهولة نقله عند التثبيت -->
+      <a-entity id="wardrobe-scale" visible="false">
+        <a-entity id="wardrobe-inner">
+          <a-entity id="body" gltf-model="body.glb"></a-entity>
+
+          <!-- محور دوران door1 (بيتظبط من إحداثيات Rhino تحت) -->
+          <a-entity id="door1-pivot">
+            <a-entity id="door1" gltf-model="door1.glb"></a-entity>
+          </a-entity>
+
+          <a-entity id="d1" gltf-model="d1.glb"></a-entity>
+          <a-entity id="d2" gltf-model="d2.glb"></a-entity>
+        </a-entity>
+      </a-entity>
+
+      <a-entity camera></a-entity>
+    </a-scene>
+
+    <script>
+      // ===== الإعدادات السريعة للتجربة والتعديل =====
+      const HINGE_RHINO_CM = { x: -33.7, y: 301.0, z: 16.3 }; // إحداثيات EvaluatePt لـ door1
+      const DOOR1_ANGLE_DEG = 85;    // لو الضلفة فتحت لجوه بدل لبره غيّرها إلى -85
+      const DRAWER_OPEN_CM = 30;     // مسافة فتح الدرجين بالسنتيمتر (لو فتحوا لورا خليها -30)
+      const TARGET_WIDTH = 1.5;      // حجم الدولاب نسبةً لعرض الماركر (كبره أو صغره من هنا)
+      const ANIM_DURATION_MS = 600;  // سرعة الحركة بالملي ثانية (600 = 0.6 ثانية)
+      // =============================================
+
+      const statusEl = document.getElementById('status');
+      const lockBtn = document.getElementById('lockBtn');
+      const camBtn = document.getElementById('camBtn');
+
+      const sceneEl = document.querySelector('a-scene');
+      const markerEl = document.getElementById('myMarker');
+      const scaleWrapper = document.getElementById('wardrobe-scale');
+      const innerWrapper = document.getElementById('wardrobe-inner');
+
+      const bodyEl = document.getElementById('body');
+      const door1PivotEl = document.getElementById('door1-pivot');
+      const door1El = document.getElementById('door1');
+      const d1El = document.getElementById('d1');
+      const d2El = document.getElementById('d2');
+
+      let unitFactor = 0.01;
+      let isReady = false;
+      let isLocked = false;
+      let baseScale = 1;
+      const loadedModels = { body: false, door1: false, d1: false, d2: false };
+
+      // ربط الموديل داخل الماركر عند البداية
+      markerEl.object3D.add(scaleWrapper.object3D);
+
+      function isWardrobeInteractive() {
+        return isReady && (isLocked || markerEl.object3D.visible);
+      }
+
+      function updateStatus() {
+        const doneCount = Object.values(loadedModels).filter(Boolean).length;
+        if (doneCount < 4) {
+          statusEl.textContent = `جاري تحميل الموديل (${doneCount}/4)...`;
+        } else if (isLocked) {
+          statusEl.textContent = 'الموديل مثبّت — المس الضلفة أو أي درج لفتحه أو قفله';
+        } else if (!markerEl.object3D.visible) {
+          statusEl.textContent = 'وجّه الكاميرا على ماركر IT';
+        } else {
+          statusEl.textContent = 'المس الضلفة أو أي درج، أو اضغط «تثبيت الموديل»';
+        }
+
+        lockBtn.disabled = !(isReady && (markerEl.object3D.visible || isLocked));
+      }
+
+      // ===== ميزة تثبيت الموديل حتى لو الماركر اختفى =====
+      function toggleLock() {
+        if (!isReady) return;
+
+        if (!isLocked) {
+          if (!markerEl.object3D.visible) return;
+
+          sceneEl.object3D.updateMatrixWorld(true);
+          const worldPos = new THREE.Vector3();
+          const worldQuat = new THREE.Quaternion();
+          const worldScale = new THREE.Vector3();
+          scaleWrapper.object3D.getWorldPosition(worldPos);
+          scaleWrapper.object3D.getWorldQuaternion(worldQuat);
+          scaleWrapper.object3D.getWorldScale(worldScale);
+
+          sceneEl.object3D.add(scaleWrapper.object3D);
+          scaleWrapper.object3D.position.copy(worldPos);
+          scaleWrapper.object3D.quaternion.copy(worldQuat);
+          scaleWrapper.object3D.scale.copy(worldScale);
+          scaleWrapper.object3D.visible = true;
+
+          isLocked = true;
+          lockBtn.textContent = 'فك التثبيت';
+          lockBtn.classList.add('active');
+        } else {
+          markerEl.object3D.add(scaleWrapper.object3D);
+          scaleWrapper.object3D.position.set(0, 0, 0);
+          scaleWrapper.object3D.quaternion.identity();
+          scaleWrapper.object3D.scale.set(baseScale, baseScale, baseScale);
+
+          isLocked = false;
+          lockBtn.textContent = 'تثبيت الموديل';
+          lockBtn.classList.remove('active');
+        }
+        updateStatus();
+      }
+
+      lockBtn.addEventListener('click', toggleLock);
+
+      // ===== ميزة تغيير الكاميرا بين كاميرات الموبايل =====
+      let videoDevices = [];
+      let currentDeviceIndex = 0;
+
+      async function loadCameras() {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) {
+          camBtn.disabled = true;
+          return;
+        }
+        try {
+          const devices = await navigator.mediaDevices.enumerateDevices();
+          videoDevices = devices.filter((d) => d.kind === 'videoinput');
+          if (videoDevices.length <= 1) {
+            camBtn.disabled = true;
+            camBtn.textContent = 'كاميرا واحدة فقط';
+          } else {
+            camBtn.disabled = false;
+            const arVideo = document.querySelector('#arjs-video');
+            const activeTrack = arVideo && arVideo.srcObject
+              ? arVideo.srcObject.getVideoTracks()[0]
+              : null;
+            const activeId = activeTrack ? activeTrack.getSettings().deviceId : null;
+            const foundIdx = videoDevices.findIndex((d) => d.deviceId === activeId);
+            if (foundIdx >= 0) currentDeviceIndex = foundIdx;
+          }
+        } catch (err) {
+          console.warn('Could not enumerate cameras:', err);
+        }
+      }
+
+      async function switchCamera()
